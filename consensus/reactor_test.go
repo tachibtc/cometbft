@@ -1305,3 +1305,44 @@ func (app *consensusParamsUpdatingApp) FinalizeBlock(
 }
 
 //
+
+// A peer that missed our round step must learn it later, even though our step
+// never changes: we may be waiting for the votes it doesn't know to send us.
+func TestReactorReannouncesRoundStep(t *testing.T) {
+	const n = 2
+	css, cleanup := randConsensusNet(t, n, "consensus_reactor_test", newMockTickerFunc(false), newKVStore)
+	defer cleanup()
+
+	reactors := make([]*Reactor, n)
+	for i := range reactors {
+		reactors[i] = NewReactor(css[i], true)
+		reactors[i].SetLogger(css[i].Logger)
+		reactors[i].SetEventBus(css[i].eventBus)
+		reactors[i].roundStepAnnounceInterval = 50 * time.Millisecond
+	}
+	switches := p2p.MakeConnectedSwitches(config.P2P, n, func(i int, s *p2p.Switch) *p2p.Switch {
+		s.AddReactor("CONSENSUS", reactors[i])
+		return s
+	}, p2p.Connect2Switches)
+	defer func() {
+		// Consensus never ran, so stopping must not wait for it.
+		reactors[0].waitSync.Store(true)
+		for _, s := range switches {
+			_ = s.Stop()
+		}
+	}()
+
+	// What reactor 1 knows about reactor 0.
+	height := func() int64 {
+		return switches[1].Peers().Copy()[0].Get(types.PeerStateKey).(*PeerState).GetHeight()
+	}
+
+	// While syncing, nothing is announced.
+	time.Sleep(200 * time.Millisecond)
+	require.Zero(t, height())
+
+	// Reactor 0 leaves sync without a step change, so only the routine can tell.
+	reactors[0].waitSync.Store(false)
+	require.Eventually(t, func() bool { return height() == css[0].GetRoundState().Height },
+		5*time.Second, 20*time.Millisecond)
+}

@@ -3,6 +3,7 @@ package lp2p
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/assert"
@@ -226,4 +227,41 @@ func TestPeerSet(t *testing.T) {
 			assert.ElementsMatch(t, expectedIDs, copiedIDs)
 		})
 	})
+}
+
+// A message can be handled as soon as a peer is in the set, so the peer must be
+// initialized by then. A duplicate must not be initialized at all.
+func TestPeerSetInitsPeerBeforePublishingIt(t *testing.T) {
+	hosts := makeTestHosts(t, 2)
+	require.NoError(t, hosts[0].Connect(context.Background(), hosts[1].AddrInfo()))
+
+	ps := NewPeerSet(hosts[0], p2p.NopMetrics(), log.NewNopLogger())
+	key := peerIDToKey(hosts[1].ID())
+
+	const initialized = "initialized"
+	inits := 0
+	opts := PeerAddOptions{OnBeforeStart: func(p *Peer) {
+		time.Sleep(50 * time.Millisecond) // widen the gap a message could hit
+		p.Set(initialized, true)
+		inits++
+	}}
+
+	early := make(chan bool, 1)
+	go func() {
+		for {
+			if p := ps.Get(key); p != nil {
+				early <- p.Get(initialized) == nil
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	_, err := ps.Add(hosts[1].AddrInfo(), opts)
+	require.NoError(t, err)
+	assert.False(t, <-early, "peer was visible before it was initialized")
+
+	_, err = ps.Add(hosts[1].AddrInfo(), opts)
+	require.ErrorIs(t, err, ErrPeerExists)
+	assert.Equal(t, 1, inits)
 }
