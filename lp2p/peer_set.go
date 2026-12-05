@@ -88,13 +88,8 @@ func (ps *PeerSet) Add(addrInfo peer.AddrInfo, opts PeerAddOptions) (*Peer, erro
 		return nil, errors.Wrap(err, "failed to create peer")
 	}
 
-	set := ps.set(id, p)
-	if !set {
+	if !ps.set(id, p, opts.OnBeforeStart) {
 		return nil, ErrPeerExists
-	}
-
-	if opts.OnBeforeStart != nil {
-		opts.OnBeforeStart(p)
 	}
 
 	if err := p.Start(); err != nil {
@@ -232,12 +227,21 @@ func (ps *PeerSet) getByKey(key p2p.ID) (*Peer, bool) {
 }
 
 // set adds a peer to the peer set and returns true if it was added
-func (ps *PeerSet) set(id peer.ID, p *Peer) bool {
+//
+// It calls init (if any) before the peer becomes visible. Message handling looks
+// peers up here, and reactors panic on one that InitPeer hasn't seen, dropping
+// the message. init runs under ps.mu, so it must not use the peer set. It is not
+// called for a duplicate: mempool's InitPeer reserves an ID that would leak.
+func (ps *PeerSet) set(id peer.ID, p *Peer, init func(*Peer)) bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	if _, ok := ps.peers[id]; ok {
 		return false
+	}
+
+	if init != nil {
+		init(p)
 	}
 
 	ps.peers[id] = p

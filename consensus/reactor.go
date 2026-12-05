@@ -33,6 +33,9 @@ const (
 
 	blocksToContributeToBecomeGoodPeer = 10000
 	votesToContributeToBecomeGoodPeer  = 10000
+
+	// defaultRoundStepAnnounceInterval: see announceRoundStepRoutine.
+	defaultRoundStepAnnounceInterval = 5 * time.Second
 )
 
 //-----------------------------------------------------------------------------
@@ -52,6 +55,8 @@ type Reactor struct {
 
 	consensusParams atomic.Pointer[types.ConsensusParams] // copy of latest blocks consensus params
 
+	roundStepAnnounceInterval time.Duration // set before Start
+
 	Metrics *Metrics
 }
 
@@ -65,6 +70,8 @@ func NewReactor(consensusState *State, waitSync bool, options ...ReactorOption) 
 		rs:            consensusState.getRoundState(),
 		initialHeight: atomic.Int64{},
 		Metrics:       NopMetrics(),
+
+		roundStepAnnounceInterval: defaultRoundStepAnnounceInterval,
 	}
 	// Initialize consensusParams with a copy of the consensus state's params
 	params := consensusState.state.ConsensusParams
@@ -91,6 +98,8 @@ func (conR *Reactor) OnStart() error {
 
 	// start routine that computes peer statistics for evaluating peer quality
 	go conR.peerStatsRoutine()
+
+	go conR.announceRoundStepRoutine()
 
 	conR.subscribeToBroadcastEvents()
 
@@ -588,6 +597,32 @@ func makeRoundStepMessage(rs *cstypes.RoundState) (nrsMsg *cmtcons.NewRoundStep)
 		LastCommitRound:       rs.LastCommit.GetRound(),
 	}
 	return
+}
+
+// announceRoundStepRoutine re-sends our round step to all peers every
+// roundStepAnnounceInterval.
+//
+// It is otherwise sent only when a peer is added or our step changes. Over
+// lib-p2p a peer can be added while its host is up but its consensus reactor
+// isn't running yet, so it never sees that message. If we then wait for votes,
+// our step never changes: the peer keeps us at height 0, gossips us nothing, and
+// we are stuck until restarted. Receivers ignore a round step that isn't newer.
+func (conR *Reactor) announceRoundStepRoutine() {
+	ticker := time.NewTicker(conR.roundStepAnnounceInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-conR.Quit():
+			return
+		case <-ticker.C:
+			if conR.WaitSync() {
+				continue
+			}
+			rs := conR.getRoundState()
+			conR.broadcastNewRoundStepMessage(&rs)
+		}
+	}
 }
 
 func (conR *Reactor) sendNewRoundStepMessage(peer p2p.Peer) {
