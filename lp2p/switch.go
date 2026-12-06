@@ -39,6 +39,17 @@ type Switch struct {
 	// BaseService has similar field, but it triggered BEFORE OnStart().
 	// This leads to concurrent peers provisioning between bootstrapping peers and accepting incoming messages
 	active atomic.Bool
+
+	// mu guards persistent and redialing.
+	mu sync.Mutex
+	// persistent holds peers made persistent at runtime (EnsurePersistentPeer),
+	// in addition to the persistent bootstrap peers from config.
+	persistent map[peer.ID]struct{}
+	// redialing holds the wake channel of each running reconnect loop, so there
+	// is at most one loop per peer and a new connection can cut its backoff short.
+	redialing map[peer.ID]chan struct{}
+	// notifiee reports host connections (see onConnected).
+	notifiee *network.NotifyBundle
 }
 
 // SwitchReactor is a pair of name and reactor.
@@ -71,6 +82,9 @@ func NewSwitch(
 		metrics: metrics,
 
 		active: atomic.Bool{},
+
+		persistent: make(map[peer.ID]struct{}),
+		redialing:  make(map[peer.ID]chan struct{}),
 	}
 
 	base := service.NewBaseService(logger, "LibP2P Switch", s)
@@ -122,6 +136,25 @@ func (s *Switch) OnStart() error {
 	// it will be provisioned in the background via resolvePeer()
 	s.active.Store(true)
 
+	// 2b. watch host connections: when the host connects to a persistent peer
+	// that isn't in the peer set (e.g. a DHT found it again after a partition),
+	// add it now instead of waiting out its reconnect backoff.
+	s.notifiee = &network.NotifyBundle{
+		ConnectedF: func(_ network.Network, c network.Conn) { s.onConnected(c.RemotePeer()) },
+	}
+	s.host.Network().Notify(s.notifiee)
+
+	// 2c. dial peers made persistent before the switch started.
+	s.mu.Lock()
+	early := make([]peer.ID, 0, len(s.persistent))
+	for id := range s.persistent {
+		early = append(early, id)
+	}
+	s.mu.Unlock()
+	for _, id := range early {
+		s.redial(peer.AddrInfo{ID: id}, s.persistentOpts(id))
+	}
+
 	// 3. connect bootstrap peers
 	bootstrapPeers := s.host.BootstrapPeers()
 	s.Logger.Info("Connecting to bootstrap peers", "count", len(bootstrapPeers))
@@ -146,7 +179,7 @@ func (s *Switch) OnStart() error {
 					"err", err,
 				)
 
-				go s.reconnectPeer(bp.AddrInfo, MaxReconnectBackoff, opts)
+				s.redial(bp.AddrInfo, opts)
 			}
 		}(bp)
 	}
@@ -158,6 +191,10 @@ func (s *Switch) OnStart() error {
 
 func (s *Switch) OnStop() {
 	s.Logger.Info("Stopping LibP2PSwitch")
+
+	if s.notifiee != nil {
+		s.host.Network().StopNotify(s.notifiee)
+	}
 
 	s.reactors.Stop()
 	s.peerSet.RemoveAll(PeerRemovalOptions{Reason: "switch stopped"})
@@ -296,7 +333,7 @@ func (s *Switch) StopPeerForError(peer p2p.Peer, reason any) {
 		return
 	}
 
-	go s.reconnectPeer(p.AddrInfo(), MaxReconnectBackoff, PeerAddOptions{
+	s.redial(p.AddrInfo(), PeerAddOptions{
 		Persistent:    p.IsPersistent(),
 		Unconditional: p.IsUnconditional(),
 		Private:       p.IsPrivate(),
@@ -304,6 +341,101 @@ func (s *Switch) StopPeerForError(peer p2p.Peer, reason any) {
 		OnAfterStart:  s.reactors.AddPeer,
 		OnStartFailed: s.reactors.RemovePeer,
 	})
+}
+
+// EnsurePersistentPeer makes id a persistent peer while the switch runs, the
+// same as a persistent bootstrap peer from config: it is added to the peer set
+// as soon as the host can reach it, and redialed whenever it drops.
+//
+// addrs may be empty. Dials use the host's peerstore, so addresses learned
+// later (for example from a DHT) are picked up, and a host connection to id
+// from anywhere adds it at once (see onConnected). Calling it again for the
+// same peer only adds addresses. Safe before and after Start.
+func (s *Switch) EnsurePersistentPeer(id peer.ID, addrs ...ma.Multiaddr) {
+	if id == "" || id == s.host.ID() {
+		return
+	}
+	if len(addrs) > 0 {
+		s.host.Peerstore().AddAddrs(id, addrs, peerstore.AddressTTL)
+	}
+
+	s.mu.Lock()
+	_, known := s.persistent[id]
+	s.persistent[id] = struct{}{}
+	s.mu.Unlock()
+
+	if !known {
+		s.Logger.Info("Added persistent peer", "peer_id", id.String(), "addrs", len(addrs))
+	}
+	if !s.isActive() || s.peerSet.Get(peerIDToKey(id)) != nil {
+		return // OnStart dials it, or it is already a peer
+	}
+	s.redial(peer.AddrInfo{ID: id, Addrs: addrs}, s.persistentOpts(id))
+}
+
+// isPersistentPeer reports whether id is a persistent bootstrap peer or was
+// made persistent with EnsurePersistentPeer.
+func (s *Switch) isPersistentPeer(id peer.ID) bool {
+	if bp, ok := s.host.BootstrapPeer(id); ok && bp.Persistent {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.persistent[id]
+	return ok
+}
+
+// persistentOpts are the peer options for redialing persistent peer id.
+func (s *Switch) persistentOpts(id peer.ID) PeerAddOptions {
+	if bp, ok := s.host.BootstrapPeer(id); ok {
+		opts := s.bootstrapPeerOpts(bp)
+		opts.Persistent = true
+		return opts
+	}
+	return PeerAddOptions{
+		Persistent:    true,
+		OnBeforeStart: s.reactors.InitPeer,
+		OnAfterStart:  s.reactors.AddPeer,
+		OnStartFailed: s.reactors.RemovePeer,
+	}
+}
+
+// onConnected runs when the host gains a connection. If the remote is a
+// persistent peer that isn't in the peer set, its reconnect loop is woken (or
+// started) so it is added now rather than after its backoff, which can be
+// minutes. Must not block: libp2p calls it synchronously.
+func (s *Switch) onConnected(id peer.ID) {
+	if !s.isActive() || !s.isPersistentPeer(id) || s.peerSet.Get(peerIDToKey(id)) != nil {
+		return
+	}
+	s.redial(peer.AddrInfo{ID: id}, s.persistentOpts(id))
+}
+
+// redial makes sure one reconnect loop runs for addrInfo.ID: it wakes the
+// running loop, cutting its backoff short, or starts a new one.
+func (s *Switch) redial(addrInfo peer.AddrInfo, opts PeerAddOptions) {
+	id := addrInfo.ID
+	s.mu.Lock()
+	if wake, ok := s.redialing[id]; ok {
+		s.mu.Unlock()
+		select {
+		case wake <- struct{}{}:
+		default: // a wake-up is already pending
+		}
+		return
+	}
+	wake := make(chan struct{}, 1)
+	s.redialing[id] = wake
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			delete(s.redialing, id)
+			s.mu.Unlock()
+		}()
+		s.reconnectPeer(addrInfo, MaxReconnectBackoff, opts, wake)
+	}()
 }
 
 func (s *Switch) IsDialingOrExistingAddress(addr *p2p.NetAddress) bool {
@@ -501,6 +633,9 @@ func (s *Switch) resolvePeer(id peer.ID, connRemoteAddr ma.Multiaddr) (p2p.Peer,
 		isPersistent = bp.Persistent
 		isUnconditional = bp.Unconditional
 	}
+	if !isPersistent {
+		isPersistent = s.isPersistentPeer(id) // made persistent at runtime
+	}
 
 	// let's try to provision it
 	opts := PeerAddOptions{
@@ -586,8 +721,11 @@ func (s *Switch) bootstrapPeer(ctx context.Context, addrInfo peer.AddrInfo, opts
 }
 
 // reconnectPeer reconnects persistent peers back to the host.
-// uses exponential backoff to reconnect.
-func (s *Switch) reconnectPeer(addrInfo peer.AddrInfo, backoffMax time.Duration, opts PeerAddOptions) {
+// uses exponential backoff to reconnect. A value on wake (see redial) ends the
+// current wait at once and resets the backoff: the host has just connected to
+// the peer, so the next attempt should succeed. Start it through redial, which
+// keeps it to one loop per peer.
+func (s *Switch) reconnectPeer(addrInfo peer.AddrInfo, backoffMax time.Duration, opts PeerAddOptions, wake <-chan struct{}) {
 	defer func() {
 		if r := recover(); r != nil {
 			s.Logger.Error("Panic in (*lp2p.Switch).reconnectTo", "panic", r)
@@ -597,11 +735,16 @@ func (s *Switch) reconnectPeer(addrInfo peer.AddrInfo, backoffMax time.Duration,
 	backoff := 1 * time.Second
 	sleep := func() {
 		jitter := time.Duration(rand.Intn(100)) * time.Millisecond
-		time.Sleep(backoff + jitter)
-
-		backoff *= 2
-		if backoffMax > 0 && backoff > backoffMax {
-			backoff = backoffMax
+		t := time.NewTimer(backoff + jitter)
+		defer t.Stop()
+		select {
+		case <-t.C:
+			backoff *= 2
+			if backoffMax > 0 && backoff > backoffMax {
+				backoff = backoffMax
+			}
+		case <-wake:
+			backoff = 1 * time.Second
 		}
 	}
 
@@ -637,8 +780,18 @@ func (s *Switch) reconnectPeer(addrInfo peer.AddrInfo, backoffMax time.Duration,
 			continue
 		}
 
-		// 2. add peer to the peer set
-		_, err := s.peerSet.Add(addrInfo, opts)
+		// 2. add peer to the peer set. A peer made persistent at runtime may
+		// have been given no addresses; the connection just made has them.
+		toAdd := addrInfo
+		if len(toAdd.Addrs) == 0 {
+			toAdd = s.host.Peerstore().PeerInfo(addrInfo.ID)
+			if len(toAdd.Addrs) == 0 {
+				for _, c := range s.host.Network().ConnsToPeer(addrInfo.ID) {
+					toAdd.Addrs = append(toAdd.Addrs, c.RemoteMultiaddr())
+				}
+			}
+		}
+		_, err := s.peerSet.Add(toAdd, opts)
 		if err != nil && !errors.Is(err, ErrPeerExists) {
 			s.Logger.Error(
 				"Failed to add peer after reconnection",
